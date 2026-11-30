@@ -7,6 +7,7 @@ This module contains various functions that relate to the configuration of the I
 import collections
 import platform
 import os
+import getpass
 import socket
 import warnings
 from pyissm.tools import wrappers
@@ -402,14 +403,14 @@ def get_username():
     'john_doe'
     """
 
-    # Determine username based on operating system
-    if 'Windows' in platform.system():
-        user_name = os.environ['USERNAME']
-    else:
-        user_name = os.environ['USER']
-
-    # Return empty string if user_name is None
+    # Determine username based on operating system. The variable may be unset (e.g. in containers or CI),
+    # so fall back to getpass (other variables, then the password database) and finally to ''.
+    variable = 'USERNAME' if 'Windows' in platform.system() else 'USER'
+    user_name = os.environ.get(variable)
     if not user_name:
-        user_name = ''
+        try:
+            user_name = getpass.getuser()
+        except Exception:
+            user_name = ''
 
-    return user_name
+    return user_name or ''

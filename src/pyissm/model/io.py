@@ -87,7 +87,7 @@ def load_model(path):
         for attr in group.ncattrs():
             
             ## Skip special attributes used for metadata (e.g., classtype, __IS_DICT__)
-            if attr in ("classtype", "__IS_DICT__"):
+            if attr in ("classtype", "__IS_DICT__", "__RESULTS_LAYOUT__"):
                 continue
             val = group.getncattr(attr)
             
@@ -357,9 +357,15 @@ def load_model(path):
                             print(f"⚠️ Failed to set state for '{sub_grp_name}': {e}")
                             continue
 
-                        ## If the object is a collapsed solutionstep from TransientSolution, expand back into solution for consistency
-                        if isinstance(obj, model.classes.results.solutionstep) and sub_grp_name == "TransientSolution":
-                            obj = _expand_step_to_solution(obj)
+                        ## Rebuild the solution from the stored step: expand collapsed steps (TransientSolution, and other
+                        ## multi-step solutions), wrap a single step, as loading ISSM output gives results.solution objects
+                        if isinstance(obj, model.classes.results.solutionstep):
+                            layout = sub_grp.getncattr("__RESULTS_LAYOUT__") if "__RESULTS_LAYOUT__" in sub_grp.ncattrs() else None
+                            if sub_grp_name == "TransientSolution" or layout == "collapsed":
+                                obj = _expand_step_to_solution(obj)
+                            elif layout == "single_step":
+                                _normalize_loaded_attributes(obj)
+                                obj = model.classes.results.solution([obj])
 
                         ## Normalize data types
                         _normalize_loaded_attributes(obj)
@@ -479,8 +485,9 @@ def save_model(md, path, verbose = 0):
     - Nested dictionaries and OrderedDicts are serialized recursively into NetCDF groups.
     - Nested objects with `__getstate__()` or `__dict__` are serialized recursively.
     - The 'results' attribute is treated specially:
-        - `TransientSolution` objects are collapsed to a single step for storage.
-        - Other solution types with scalar steps or simple attributes are written as-is.
+        - `TransientSolution` (and any other multi-step solution) is collapsed to a single step for storage.
+        - A single-step solution (e.g. `StressbalanceSolution`) is stored as that step.
+        - `load_model` rebuilds both as :class:`results.solution` objects (``__RESULTS_LAYOUT__`` attribute).
     - Compression (`zlib=True`) is enabled for numeric variables; string arrays are uncompressed.
     - Any attribute that cannot be serialized is skipped, with a warning printed if `verbose > 0`.
 
@@ -705,9 +712,17 @@ def save_model(md, path, verbose = 0):
                     ## Create subgroup for this solution (e.g., TransientSolution)
                     solution_group = results_group.createGroup(solution_name)
 
-                    ## If it's a TransientSolution, collapse solution to a single step for writing
-                    if isinstance(solution_obj, model.classes.results.solution) and solution_name == "TransientSolution":
-                        solution_obj = _collapse_solution_to_step(solution_obj)
+                    ## Write solutions through their steps (a solution's own state is a list of step objects plus a cache).
+                    ## TransientSolution and other multi-step solutions are collapsed to a single step (fields stacked
+                    ## over time); a single-step solution (e.g. StressbalanceSolution) writes its step directly.
+                    if isinstance(solution_obj, model.classes.results.solution):
+                        steps = solution_obj.steps or []
+                        if solution_name == "TransientSolution" or len(steps) != 1:
+                            solution_obj = _collapse_solution_to_step(solution_obj)
+                            solution_group.setncattr("__RESULTS_LAYOUT__", "collapsed")
+                        else:
+                            solution_obj = steps[0]
+                            solution_group.setncattr("__RESULTS_LAYOUT__", "single_step")
 
                     _serialize_object(solution_obj, solution_group, solution_name)
 
