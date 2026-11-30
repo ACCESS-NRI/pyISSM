@@ -14,6 +14,7 @@ import warnings
 import sys
 import shutil
 import collections
+import types
 
 from pyissm import analysis, model, tools
 
@@ -921,6 +922,97 @@ def _expand_step_to_solution(step_obj):
 
     return sol
 
+def _mesh_2d_view(md):
+    """The 2D (base) mesh of an extruded model, in the form grid_model_field expects."""
+    return types.SimpleNamespace(mesh = types.SimpleNamespace(x = md.mesh.x2d,
+                                                              y = md.mesh.y2d,
+                                                              elements = md.mesh.elements2d,
+                                                              numberofvertices = md.mesh.numberofvertices2d,
+                                                              numberofelements = md.mesh.numberofelements2d))
+
+def _field_to_2d(md, field, layer = None):
+    """
+    Reduce a field on a 3D mesh to the 2D mesh.
+
+    ``field`` is a vertex or element field, either static (n,) or with one row per time step (nt, n);
+    anything else (scalars, scalar time series) is returned unchanged. ``layer`` is 'base' (default),
+    'surface', 'depth_average' or a layer number (1 = base).
+    """
+    if layer is None or (isinstance(layer, float) and np.isnan(layer)) or (isinstance(layer, str) and not layer.strip()):
+        layer = 'base'
+    if isinstance(layer, str):
+        layer = layer.strip().lower()
+
+    sizes = (md.mesh.numberofvertices, md.mesh.numberofelements)
+
+    def reduce(values):
+        on_elements = values.shape[0] == md.mesh.numberofelements
+        nlayers = md.mesh.numberoflayers - 1 if on_elements else md.mesh.numberoflayers
+        if layer == 'depth_average':
+            return model.mesh.depth_average(md, values)
+        if layer == 'base':
+            k = 1
+        elif layer == 'surface':
+            k = nlayers
+        else:
+            try:
+                k = int(float(layer))
+            except (TypeError, ValueError):
+                raise ValueError(f"export_gridded_model: issmLayer must be 'base', 'surface', 'depth_average' or a layer number, got {layer!r}.")
+            if not 1 <= k <= nlayers:
+                raise ValueError(f"export_gridded_model: issmLayer {k} is outside 1-{nlayers} for this {'element' if on_elements else 'vertex'} field.")
+        return model.mesh._project_2d(md, values, k)
+
+    if field.ndim == 1 and field.shape[0] in sizes:
+        return reduce(field)
+    if field.ndim == 2 and field.shape[1] in sizes:
+        return np.stack([reduce(values) for values in field])
+    return field
+
+def _variable_type(row):
+    """'FL' for flux variables, 'ST' (state, the default) otherwise, from the optional outputVariableType column."""
+    kind = row.get('outputVariableType')
+    if isinstance(kind, str) and kind.strip().upper() in ('FL', 'FLUX'):
+        return 'FL'
+    return 'ST'
+
+def _time_bins(model_time, interval):
+    """Group output times into intervals ((k - 1) * interval, k * interval]; keep intervals that contain an output."""
+    if interval is None or not np.isfinite(interval) or interval <= 0:
+        raise ValueError(f'export_gridded_model: output_interval must be a positive number of years, got {interval}.')
+    index = np.ceil(model_time / interval - 1e-9)  # tolerance so that e.g. 0.9999999999 yr falls in (0, 1]
+    keys = np.unique(index)
+    return {'index': index, 'keys': keys, 'start': (keys - 1) * interval, 'end': keys * interval}
+
+def _aggregate_in_time(values, model_time, bins, kind, start_time = None):
+    """
+    Aggregate values with one entry (or row) per model output time into the intervals of ``bins``.
+
+    State variables ('ST') take the last output in each interval. Flux variables ('FL') take the mean,
+    weighted by the length of each model step (from the previous output, or from ``start_time`` for the
+    first one).
+    """
+    values = np.asarray(values, dtype = float)
+    if len(model_time) > 1:
+        first_step = model_time[1] - model_time[0]
+    else:
+        first_step = 1.
+    if start_time is not None and np.isfinite(start_time) and start_time < model_time[0]:
+        first_previous = start_time
+    else:
+        first_previous = model_time[0] - first_step
+    step_length = model_time - np.concatenate(([first_previous], model_time[:-1]))
+
+    aggregated = []
+    for key in bins['keys']:
+        members = np.where(bins['index'] == key)[0]
+        if kind == 'FL':
+            weights = step_length[members]
+            aggregated.append(np.tensordot(weights, values[members], axes = (0, 0)) / weights.sum())
+        else:
+            aggregated.append(values[members[np.argmax(model_time[members])]])
+    return np.array(aggregated)
+
 def export_gridded_model(md,
                          out_file,
                          grid_x,
@@ -928,7 +1020,8 @@ def export_gridded_model(md,
                          variable_map = None,
                          method = 'linear',
                          domain_mask = None,
-                         fill_value = np.nan):
+                         fill_value = np.nan,
+                         output_interval = None):
     """
     Export gridded model variables to a NetCDF file based on a variable mapping specification.
 
@@ -959,6 +1052,14 @@ def export_gridded_model(md,
         the domain are masked or set to `fill_value`.
     fill_value : float, optional
         Value to use for missing or masked data in the NetCDF output. Default is `np.nan`.
+    output_interval : float, optional
+        Aggregate transient output into intervals of this length [yr] (e.g. ``1`` for the yearly output the
+        ISMIP6 data request asks for). Each interval ``((k - 1) * output_interval, k * output_interval]`` is
+        written at its end time, with its bounds in ``time_bounds``. State variables (``outputVariableType``
+        ``ST``, the default) take the last model output in the interval; flux variables (``FL``) take the
+        mean over the interval, weighted by the length of each model step (a step is assigned to the interval
+        containing its end time). Only intervals containing at least one model output are written. Default is
+        None: every model output time is written as is.
 
     Raises
     ------
@@ -975,6 +1076,12 @@ def export_gridded_model(md,
     - Handles custom unit conversions as defined in the variable map.
     - Includes ISMIP-specific variable logic where applicable.
     - Output NetCDF will contain `grid_x`, `grid_y`, and optionally `time` dimensions.
+    - 3D models are supported: each field is reduced to the 2D mesh before gridding, according to the
+      optional ``issmLayer`` column of the variable map: ``base`` (default when blank, as used by
+      ``Model.collapse``), ``surface``, ``depth_average``, or a layer number (1 = base). For element
+      fields, ``surface`` is the top element layer.
+    - The optional ``outputVariableType`` column (``ST`` or ``FL``) selects how ``output_interval``
+      aggregates each variable. Variable maps without these columns behave as before.
 
     """
 
@@ -1018,11 +1125,27 @@ def export_gridded_model(md,
         var_y[:] = grid_y[:,0]
 
         # If TransientSolution is in the request and exists in the model, create the time dimension
+        model_time = time_bins = None
         if 'TransientSolution' in var_map['issmModelSubgroup'].values and tools.general.has_nested_attr(md, 'results', 'TransientSolution'):
-            time = getattr(md.results.TransientSolution, 'time')
-            nc_file.createDimension('time', len(time))
+            model_time = np.atleast_1d(np.asarray(getattr(md.results.TransientSolution, 'time'), dtype = float))
+            if output_interval is None:
+                out_time = model_time
+            else:
+                time_bins = _time_bins(model_time, output_interval)
+                out_time = time_bins['end']
+            nc_file.createDimension('time', len(out_time))
             var_time = nc_file.createVariable('time', 'f4', ('time'), fill_value=fill_value)
-            var_time[:] = time
+            var_time[:] = out_time
+            if time_bins is not None:
+                nc_file.createDimension('bnds', 2)
+                var_bounds = nc_file.createVariable('time_bounds', 'f4', ('time', 'bnds'))
+                var_bounds[:] = np.column_stack((time_bins['start'], time_bins['end']))
+                var_time.bounds = 'time_bounds'
+
+        # 3D models are gridded on the 2D mesh, after reducing each field to it
+        is3d = md.mesh.domain_type().lower() == '3d'
+        md_grid = _mesh_2d_view(md) if is3d else md
+        mesh_sizes = (md_grid.mesh.numberofvertices, md_grid.mesh.numberofelements)
 
         ## Loop over each row of the var_map dataframe.
         for _, row in var_map.iterrows():
@@ -1096,68 +1219,56 @@ def export_gridded_model(md,
 
             ## ------------------------------------------------
             ## At this point, the variable exists and it should be added to the NetCDF file
+            variable = np.asarray(variable)
+
+            ## 3D models: reduce mesh fields to the 2D mesh (static or one row per time step)
+            if is3d:
+                variable = _field_to_2d(md, variable, row.get('issmLayer'))
+
+            is_transient_field = model_time is not None and variable.ndim == 2 and variable.shape[0] == len(model_time)
+            is_timeseries = (model_time is not None and variable.ndim == 1 and len(variable) == len(model_time)
+                             and len(variable) not in mesh_sizes)
+
+            ## Aggregate in time (on the mesh, before gridding)
+            if time_bins is not None and (is_transient_field or is_timeseries):
+                variable = _aggregate_in_time(variable, model_time, time_bins, _variable_type(row), getattr(getattr(md, 'timestepping', None), 'start_time', None))
+
+            ## Gridding method: force nearest-neighbour interpolation for mask/levelset variables
+            if issm_variable in nn_interp_list:
+                variable_method, method_note = 'nearest', ' using NN interpolation'
+            else:
+                variable_method, method_note = method, ''
 
             ## CASE 1 - Transient 2D field
-            if variable.ndim == 2:
-
-                ## Grid the variable
-                # If mask/levelset variable requested, force nearest-neighbour interpolation method
-                if issm_variable in nn_interp_list:
-                    print(f"Gridding: \033[1m{issm_variable}\033[0m using NN interpolation")
-                    variable_grid = model.mesh.grid_model_field(md, variable, grid_x, grid_y, method = 'nearest', domain_mask = domain_mask)
-
-                # Otherwise interpolate using the specified method
-                else:
-                    variable_grid = model.mesh.grid_model_field(md, variable, grid_x, grid_y, method = method, domain_mask = domain_mask)
-                    print(f"Gridding: \033[1m{issm_variable}\033[0m")
-
+            if is_transient_field:
+                print(f"Gridding: \033[1m{issm_variable}\033[0m{method_note}")
+                variable_grid = model.mesh.grid_model_field(md_grid, variable, grid_x, grid_y, method = variable_method, domain_mask = domain_mask)
                 ## Create variable in nc_file with t/y/x dimensions
                 nc_var = nc_file.createVariable(row['outputVariableName'], 'f4', ('time', 'grid_y', 'grid_x'), fill_value = fill_value)
                 nc_var[:] = variable_grid
                 nc_var.long_name = row['outputVariableLongName']
                 nc_var.units = row['outputVariableUnit']
 
+            ## CASE 2 - Static 2D field (defined on vertices OR elements)
+            elif variable.ndim == 1 and len(variable) in mesh_sizes:
+                print(f"Gridding: \033[1m{issm_variable}\033[0m{method_note}")
+                variable_grid = model.mesh.grid_model_field(md_grid, variable, grid_x, grid_y, method = variable_method, domain_mask = domain_mask)
+                ## Create variable in nc_file with y/x dimensions
+                nc_var = nc_file.createVariable(row['outputVariableName'], 'f4', ('grid_y', 'grid_x'), fill_value = fill_value)
+                nc_var[:] = variable_grid
+                nc_var.long_name = row['outputVariableLongName']
+                nc_var.units = row['outputVariableUnit']
 
-            ## Static 2D fields & timeseries data
-            if variable.ndim == 1:
-
-                ## CASE 2 - Static 2D field (defined on vertices OR elements)
-                if (len(variable) == md.mesh.numberofvertices) or (len(variable) == md.mesh.numberofelements):
-
-                    ## Grid the variable
-                    # If mask/levelset variable requested, force nearest-neighbour interpolation method
-                    if issm_variable in nn_interp_list:
-                        print(f"Gridding: \033[1m{issm_variable}\033[0m using NN interpolation")
-                        variable_grid = model.mesh.grid_model_field(md, variable, grid_x, grid_y, method='nearest', domain_mask=domain_mask)
-
-                    # Otherwise interpolate using the specified method
-                    else:
-                        variable_grid = model.mesh.grid_model_field(md, variable, grid_x, grid_y, method=method, domain_mask=domain_mask)
-                        print(f"Gridding: \033[1m{issm_variable}\033[0m")
-
-                    ## Create variable in nc_file with y/x dimensions
-                    nc_var = nc_file.createVariable(row['outputVariableName'], 'f4', ('grid_y', 'grid_x'), fill_value = fill_value)
-                    nc_var[:] = variable_grid
-                    nc_var.long_name = row['outputVariableLongName']
-                    nc_var.units = row['outputVariableUnit']
-
-                ## CASE 3 - Timeseries
-                # NOTE: time is not defined if it's not requested or doesn't exist in the model
-                try:
-                    if len(variable) == len(time):
-
-                        if not issm_group == 'ISMIP6':
-                            print(f"Found: \033[1m{issm_variable}\033[0m")
-
-                        ## Create variable in nc_file with t dimensions
-                        nc_var = nc_file.createVariable(row['outputVariableName'], 'f4', ('time'), fill_value=fill_value)
-                        nc_var[:] = variable
-                        nc_var.long_name = row['outputVariableLongName']
-                        nc_var.units = row['outputVariableUnit']
-
-                except NameError:
-                    pass
-
+            ## CASE 3 - Timeseries
+            # NOTE: time is not defined if it's not requested or doesn't exist in the model
+            elif is_timeseries:
+                if not issm_group == 'ISMIP6':
+                    print(f"Found: \033[1m{issm_variable}\033[0m")
+                ## Create variable in nc_file with t dimensions
+                nc_var = nc_file.createVariable(row['outputVariableName'], 'f4', ('time'), fill_value=fill_value)
+                nc_var[:] = variable
+                nc_var.long_name = row['outputVariableLongName']
+                nc_var.units = row['outputVariableUnit']
 
         nc_file.close()
         return
