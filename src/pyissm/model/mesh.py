@@ -2931,13 +2931,14 @@ def depth_average(md, vector):
     # Handle element data
     elif vector.shape[0] == md.mesh.numberofelements:
         vector_average = np.zeros(md.mesh.numberofelements2d)
+        # Element thickness of each layer = mean over the element's 2D vertices of the layer's vertex dz
+        elements2d = md.mesh.elements2d - 1
         for i in range(1, md.mesh.numberoflayers):
             vertices_dz = (_project_2d(md, md.mesh.z, i + 1) - _project_2d(md, md.mesh.z, i))
-            elements_dz = vertices_dz.mean(1)
+            elements_dz = vertices_dz[elements2d].mean(1)
             vector_average = vector_average + _project_2d(md, vector, i) * elements_dz
-    #vector_average = vector_average + project2d(md, vector, i) * (project2d(md, md.mesh.z, i + 1) - project2d(md, md.mesh.z, i))
         vertices_thickness = _project_2d(md, md.geometry.thickness, 1)
-        elements_thickness = vertices_thickness.mean(1)
+        elements_thickness = vertices_thickness[elements2d].mean(1)
         vector_average = vector_average / elements_thickness
     #vector_average = vector_average / project2d(md, md.geometry.thickness, 1)
 
