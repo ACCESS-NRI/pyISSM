@@ -1,7 +1,7 @@
 """
 Unit tests for pyissm.model.classes.materials module.
 
-Tests cover material property classes: ice, hydro, litho, damageice, enhancedice, estar
+Tests cover material property classes: ice, hydro, litho, damageice, enhancedice, estar, composite
 """
 
 import numpy as np
@@ -9,11 +9,11 @@ import pytest
 from types import SimpleNamespace
 
 try:
-    from pyissm.model.classes.materials import ice, hydro, litho, damageice, enhancedice, estar
+    from pyissm.model.classes.materials import ice, hydro, litho, damageice, enhancedice, estar, composite, _layered_earth_density
     MATERIALS_AVAILABLE = True
 except ImportError:
     MATERIALS_AVAILABLE = False
-    ice = hydro = litho = damageice = enhancedice = estar = None
+    ice = hydro = litho = damageice = enhancedice = estar = composite = _layered_earth_density = None
 
 pytestmark = pytest.mark.skipif(
     not MATERIALS_AVAILABLE,
@@ -254,3 +254,156 @@ class TestMaterialsInheritance:
         assert m.rho_ice == 905.0
         # Should not have the nonexistent field
         assert not hasattr(m, 'nonexistent_field') or m.rheology_B == 2.1e8
+
+
+def _read_records(path):
+    """Parse an ISSM binary file into a list of (name, format_code, value) records."""
+    records = []
+    with open(path, 'rb') as f:
+        while True:
+            header = f.read(4)
+            if not header:
+                break
+            name = f.read(int(np.frombuffer(header, np.int32)[0])).decode()
+            length = int(np.frombuffer(f.read(8), np.int64)[0])
+            body = f.read(length)
+            code = int(np.frombuffer(body[:4], np.int32)[0])
+            if code == 2:
+                value = int(np.frombuffer(body[4:8], np.int32)[0])
+            elif code == 3:
+                value = float(np.frombuffer(body[4:12], np.float64)[0])
+            elif code in (6, 7):
+                rows, cols = np.frombuffer(body[8:16], np.int32)
+                value = np.frombuffer(body[16:], np.float64).reshape(rows, cols)
+            else:
+                value = None
+            records.append((name, code, value))
+    return records
+
+
+def _mock_md(materials_obj, isslc = 1):
+    """Minimal md for materials check_consistency and marshalling."""
+    md = SimpleNamespace()
+    md.mesh = SimpleNamespace(numberofvertices = 4, numberofelements = 2)
+    md.constants = SimpleNamespace(yts = 365.25 * 24 * 3600)
+    md.transient = SimpleNamespace(isslc = isslc)
+    md.materials = materials_obj
+    md.private = SimpleNamespace(isconsistent = True)
+    md._messages = []
+    def check_message(s):
+        md.private.isconsistent = False
+        md._messages.append(s)
+    md.check_message = check_message
+    return md
+
+
+class TestMaterialsComposite:
+    """Tests for materials.composite class."""
+
+    def test_default_is_ice(self):
+        m = composite()
+        assert m.nature == ['ice']
+        assert m.rho_ice == 917.0
+        assert not hasattr(m, 'numlayers')
+
+    def test_ice_litho_fields_flat(self):
+        m = composite('ice', 'litho')
+        assert m.nature == ['ice', 'litho']
+        assert m.rheology_B == ice().rheology_B
+        assert m.numlayers == litho().numlayers
+        assert m.radius == litho().radius
+        assert m.earth_density == 5512.0
+
+    def test_unknown_nature_raises(self):
+        with pytest.raises(ValueError, match = 'not supported'):
+            composite('ice', 'basalt')
+
+    def test_duplicate_nature_raises(self):
+        with pytest.raises(ValueError, match = 'duplicate'):
+            composite('ice', 'ice')
+
+    def test_inherits_from_ice(self):
+        base = ice()
+        base.rheology_B = 1.5e8
+        m = composite('ice', 'litho', other = base)
+        assert m.rheology_B == 1.5e8
+        assert m.numlayers == 2
+
+    def test_other_composite_keeps_own_nature(self):
+        m = composite('ice', other = composite('ice', 'litho'))
+        assert m.nature == ['ice']
+        assert not hasattr(m, 'numlayers')
+
+    def test_repr_lists_each_nature(self):
+        s = repr(composite('ice', 'litho'))
+        assert 'rho_ice' in s
+        assert 'numlayers' in s
+
+    def test_str(self):
+        assert 'composite' in str(composite())
+
+    def test_marshall_records(self, tmp_path):
+        m = composite('ice', 'litho')
+        md = _mock_md(m)
+        path = tmp_path / 'composite.bin'
+        with open(path, 'wb') as fid:
+            m.marshall_class(fid, 'md.materials', md)
+        records = _read_records(path)
+        values = {}
+        for name, code, value in records:
+            values.setdefault(name, []).append(value)
+
+        assert records[0][0] == 'md.materials.nature'
+        np.testing.assert_array_equal(values['md.materials.nature'][0], [[3], [6]])
+        assert values['md.materials.type'] == [5]
+        assert values['md.materials.numlayers'] == [2]
+        assert 'md.materials.rheology_B' in values
+
+    def test_marshall_earth_density_from_layers(self, tmp_path):
+        # ISSM keeps only the first record of a name, so every earth_density record must carry the layered value
+        m = composite('ice', 'litho')
+        md = _mock_md(m)
+        path = tmp_path / 'composite.bin'
+        with open(path, 'wb') as fid:
+            m.marshall_class(fid, 'md.materials', md)
+        densities = [value for name, code, value in _read_records(path) if name == 'md.materials.earth_density']
+        expected = _layered_earth_density(m.numlayers, m.radius, m.density)
+        assert len(densities) >= 1
+        assert densities == pytest.approx([expected] * len(densities))
+        assert expected != 5512.0
+
+    def test_check_consistency_ice_litho(self):
+        m = composite('ice', 'litho')
+        md = _mock_md(m)
+        m.check_consistency(md, 'TransientSolution', ['SealevelchangeAnalysis'])
+        assert md.private.isconsistent, md._messages
+
+    def test_legacy_classtype_maps_to_composite(self):
+        from pyissm.model.classes import class_registry
+        assert class_registry.map_classtype('materials.materials') == 'materials.composite'
+
+    def test_save_load_round_trip(self, tmp_path):
+        pytest.importorskip('netCDF4')
+        from pyissm.model import Model, io as model_io
+        md = Model()
+        md.materials = composite('ice', 'litho')
+        md.materials.rheology_B = 1.5e8
+        path = str(tmp_path / 'composite.nc')
+        model_io.save_model(md, path)
+        loaded = model_io.load_model(path).materials
+        assert isinstance(loaded, composite)
+        assert list(loaded.nature) == ['ice', 'litho']
+        assert loaded.rheology_B == 1.5e8
+        assert loaded.numlayers == 2
+        np.testing.assert_allclose(loaded.radius, md.materials.radius)
+
+    def test_save_load_keeps_numeric_lists(self, tmp_path):
+        pytest.importorskip('netCDF4')
+        from pyissm.model import Model, io as model_io
+        md = Model()
+        md.materials = litho()
+        path = str(tmp_path / 'litho.nc')
+        model_io.save_model(md, path)
+        loaded = model_io.load_model(path).materials
+        np.testing.assert_allclose(loaded.radius, [1e3, 6278e3, 6378e3])
+        np.testing.assert_array_equal(loaded.rheologymodel, [0, 0])

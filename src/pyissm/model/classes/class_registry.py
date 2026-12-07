@@ -214,6 +214,7 @@ def map_classtype(classtype):
         'matdamageice.matdamageice': 'materials.damageice',
         'matenhancedice.matenhancedice': 'materials.enhancedice',
         'matestar.matestar': 'materials.estar',
+        'materials.materials': 'materials.composite',
         'mesh2d.mesh2d': 'mesh.mesh2d',
         'mesh3d.mesh3d': 'mesh.mesh3d',
         'mesh3dprisms.mesh3dprisms': 'mesh.mesh3dprisms',

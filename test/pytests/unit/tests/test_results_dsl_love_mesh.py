@@ -283,6 +283,35 @@ class TestLoveFourier:
         assert isinstance(str(l), str)
 
 
+class TestLoveLithoRequirement:
+    """Love number analyses need a litho material, either plain or inside a composite."""
+
+    @staticmethod
+    def _md(materials_obj, love_obj):
+        from types import SimpleNamespace
+        md = SimpleNamespace(materials = materials_obj, love = love_obj)
+        md.private = SimpleNamespace(isconsistent = True)
+        md.check_message = lambda s: None
+        return md
+
+    @pytest.mark.parametrize('love_class', ['default', 'fourier'])
+    def test_ice_only_raises(self, love_class):
+        from pyissm.model.classes import materials
+        l = getattr(love, love_class)()
+        with pytest.raises(RuntimeError, match = "Need a 'litho' material"):
+            l.check_consistency(self._md(materials.ice(), l), 'LoveSolution', ['LoveAnalysis'])
+
+    @pytest.mark.parametrize('love_class', ['default', 'fourier'])
+    @pytest.mark.parametrize('natures', [None, ('ice', 'litho')])
+    def test_litho_accepted(self, love_class, natures):
+        from pyissm.model.classes import materials
+        l = getattr(love, love_class)()
+        # The default istemporal = 1 trips an unrelated love.time numel bug in love.default.check_consistency
+        l.istemporal = 0
+        m = materials.litho() if natures is None else materials.composite(*natures)
+        l.check_consistency(self._md(m, l), 'LoveSolution', ['LoveAnalysis'])
+
+
 # ============== MESH TESTS ==============
 
 class TestMesh2d:

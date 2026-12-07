@@ -40,6 +40,14 @@ jobs:
     with:
       build-type: "issm-AD"
       test-args: "--range 3015:3481" 
+
+  # Job 5b: Run solid-earth (GIA / GRD) tests, which need a composite ice + litho material
+  issm_solidearth_tests:
+    needs: build_issm
+    uses: ./.github/workflows/issm-tests.yml
+    with:
+      build-type: "issm"
+      test-args: "--range 2001:2001"
   
   # Job 6: Test conda environment and pyISSM installation
   conda_env_test:
