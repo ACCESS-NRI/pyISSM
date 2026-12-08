@@ -209,6 +209,10 @@ class default(class_registry.manage_state):
         if 'LoveAnalysis' not in analyses:
             return md
 
+        # Need 'litho' material (checked first, as later checks read litho fields)
+        if not (isinstance(md.materials, materials.litho) or 'litho' in getattr(md.materials, 'nature', [])):
+            raise RuntimeError('Need a \'litho\' material to run a Fourier Love number analysis')
+
         class_utils._check_field(md, fieldname = 'love.nfreq', scalar = True, gt = 0, allow_nan = False, allow_inf = False)
         class_utils._check_field(md, fieldname = 'love.frequencies', numel = md.love.nfreq, allow_nan = False, allow_inf = False)
         class_utils._check_field(md, fieldname = 'love.sh_nmax', scalar = True, gt = 0, allow_nan = False, allow_inf = False)
@@ -246,15 +250,10 @@ class default(class_registry.manage_state):
         if md.love.chandler_wobble  == 1:
             print('Warning: Chandler wobble in Love number calculator has not been validated yet')
 
-        # Need 'litho' material
-        if not isinstance(md.materials, materials.litho) or 'litho' not in md.materials.nature:
-            raise RuntimeError('Need a \'litho\' material to run a Fourier Love number analysis')
-
-        mat = np.where(np.array(md.materials.nature) == 'litho')[0]
         if md.love.forcing_type <= 4:
-            class_utils._check_field(md, fieldname = 'love.inner_core_boundary', scalar = True, gt = 0, le = md.materials[mat].numlayers, allow_nan = False, allow_inf = False)
+            class_utils._check_field(md, fieldname = 'love.inner_core_boundary', scalar = True, gt = 0, le = md.materials.numlayers, allow_nan = False, allow_inf = False)
         elif md.love.forcing_type <= 8:
-            class_utils._check_field(md, fieldname = 'love.core_mantle_boundary', scalar = True, gt = 0, le = md.materials[mat].numlayers, allow_nan = False, allow_inf = False)
+            class_utils._check_field(md, fieldname = 'love.core_mantle_boundary', scalar = True, gt = 0, le = md.materials.numlayers, allow_nan = False, allow_inf = False)
 
         return md
     
@@ -473,6 +472,10 @@ class fourier(class_registry.manage_state):
         if 'LoveAnalysis' not in analyses:
             return md
 
+        # Need 'litho' material (checked first, as later checks read litho fields)
+        if not (isinstance(md.materials, materials.litho) or 'litho' in getattr(md.materials, 'nature', [])):
+            raise RuntimeError('Need a \'litho\' material to run a Fourier Love number analysis')
+
         class_utils._check_field(md, fieldname = 'love.nfreq', scalar = True, gt = 0, allow_nan = False, allow_inf = False)
         class_utils._check_field(md, fieldname = 'love.frequencies', numel = md.love.nfreq, allow_nan = False, allow_inf = False)
         class_utils._check_field(md, fieldname = 'love.sh_nmax', scalar = True, gt = 0, allow_nan = False, allow_inf = False)
@@ -500,15 +503,10 @@ class fourier(class_registry.manage_state):
         if md.love.chandler_wobble  == 1:
             print('Warning: Chandler wobble in Love number calculator has not been validated yet')
 
-        # Need 'litho' material
-        if not isinstance(md.materials, materials.litho) or 'litho' not in md.materials.nature:
-            raise RuntimeError('Need a \'litho\' material to run a Fourier Love number analysis')
-
-        mat = np.where(np.array(md.materials.nature) == 'litho')[0]
         if md.love.forcing_type <= 4:
-            class_utils._check_field(md, fieldname = 'love.inner_core_boundary', scalar = True, gt = 0, le = md.materials[mat].numlayers, allow_nan = False, allow_inf = False)
+            class_utils._check_field(md, fieldname = 'love.inner_core_boundary', scalar = True, gt = 0, le = md.materials.numlayers, allow_nan = False, allow_inf = False)
         elif md.love.forcing_type <= 8:
-            class_utils._check_field(md, fieldname = 'love.core_mantle_boundary', scalar = True, gt = 0, le = md.materials[mat].numlayers, allow_nan = False, allow_inf = False)
+            class_utils._check_field(md, fieldname = 'love.core_mantle_boundary', scalar = True, gt = 0, le = md.materials.numlayers, allow_nan = False, allow_inf = False)
 
         return md
     

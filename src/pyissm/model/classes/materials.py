@@ -549,11 +549,7 @@ class litho(class_registry.manage_state):
         """
 
         ## Compute earth density compatible with our layer density distribution
-        earth_density = 0
-        for i in range(self.numlayers):
-            earth_density = earth_density + (pow(self.radius[i + 1], 3) - pow(self.radius[i], 3)) * self.density[i]
-        earth_density = earth_density / pow(self.radius[self.numlayers], 3)
-        self.earth_density = earth_density
+        self.earth_density = _layered_earth_density(self.numlayers, self.radius, self.density)
 
         ## Write headers to file
         if write_type:
@@ -1182,9 +1178,162 @@ class estar(class_registry.manage_state):
 ## ------------------------------------------------------
 @class_registry.register_class
 class composite(class_registry.manage_state):
+    """
+    Composite materials class for ISSM, combining several material natures in one model.
 
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError('pyissm.model.classes.materials.composite(): Not yet implemented.')
+    This is the pyISSM equivalent of ISSM's ``materials`` class. It is needed whenever the
+    solver requires more than one material, e.g. an ice sheet coupled to a layered solid
+    earth (Ivins GRD, ``md.solidearth.settings.grdmodel = 2``), which needs a 'litho' material.
+
+    As in ISSM, the fields of every nature live directly on this object (e.g.
+    ``md.materials.rho_ice`` and ``md.materials.numlayers``), so code reading
+    ``md.materials.<field>`` works unchanged. Fields shared between natures
+    (``rho_ice``, ``rho_water``, ``rho_freshwater``, ``earth_density``) are stored once.
+
+    Parameters
+    ----------
+    *natures : str
+        Material natures to include: any of 'ice', 'litho', 'hydro'. Defaults to ('ice',).
+    other : any, optional
+        Any other class object that contains common fields to inherit from. If values
+        in `other` differ from default values, they will override the default values.
+
+    Attributes
+    ----------
+    nature : list of str
+        Material natures included in this composite.
+    (fields) :
+        All fields of :class:`ice`, :class:`litho` and/or :class:`hydro`, depending on `nature`.
+
+    Methods
+    -------
+    __init__(self, *natures, other=None)
+        Initializes the composite with the default fields of each nature.
+    __repr__(self)
+        Returns a detailed string representation of each nature's parameters.
+    __str__(self)
+        Returns a short string identifying the class.
+    marshall_class(self, fid, prefix, md=None)
+        Marshall parameters to a binary file
+
+    Examples
+    --------
+    md.materials = pyissm.model.classes.materials.composite('ice', 'litho', other = md.materials)
+    """
+
+    _supported_natures = ('ice', 'litho', 'hydro')
+
+    # Initialise with default parameters of each nature
+    def __init__(self, *natures, other = None):
+        natures = list(natures) if natures else ['ice']
+        for nature in natures:
+            if nature not in self._supported_natures:
+                raise ValueError(f"pyissm.model.classes.materials.composite: nature '{nature}' not supported (use any of {self._supported_natures})")
+        if len(set(natures)) != len(natures):
+            raise ValueError(f'pyissm.model.classes.materials.composite: duplicate nature in {natures}')
+
+        for nature in natures:
+            vars(self).update(vars(_material_registry[nature].cls()))
+        self.nature = natures
+
+        # Inherit matching fields from provided class
+        super().__init__(other)
+
+        # 'other' may itself be a composite; its natures must not replace ours, as our fields were built from ours
+        self.nature = natures
+
+    # Define repr
+    def __repr__(self):
+        s = '   Materials (composite: {}):\n'.format(', '.join(self.nature))
+        for nature in self.nature:
+            s += '\n' + _material_registry[nature].cls.__repr__(self)
+        return s
+
+    # Define class string
+    def __str__(self):
+        s = 'ISSM - materials.composite Class'
+        return s
+
+    # Extrude to 3D mesh
+    def _extrude(self, md):
+        """
+        Extrude [materials.composite] fields to 3D
+        """
+        # Only ice fields are defined on the mesh; litho and hydro fields are unaffected by extrusion
+        if 'ice' in self.nature:
+            ice._extrude(self, md)
+
+        return self
+
+    # Check model consistency
+    def check_consistency(self, md, solution, analyses):
+        """
+        Check consistency of the [materials.composite] parameters.
+
+        Parameters
+        ----------
+        md : :class:`pyissm.model.Model`
+            The model object to check.
+        solution : :class:`str`
+            The solution name to check.
+        analyses : list of :class:`str`
+            List of analyses to check consistency for.
+
+        Returns
+        -------
+        md : :class:`pyissm.model.Model`
+            The model object with any consistency errors noted.
+        """
+        # Deliberately call each nature's method with the composite as self: the fields live on the composite
+        for nature in self.nature:
+            _material_registry[nature].cls.check_consistency(self, md, solution, analyses)
+
+        return md
+
+    # Marshall method for saving the materials.composite parameters
+    def marshall_class(self, fid, prefix, md = None):
+        """
+        Marshall [materials.composite] parameters to a binary file.
+
+        Parameters
+        ----------
+        fid : file object
+            The file object to write the binary data to.
+        prefix : str
+            Prefix string used for data identification in the binary file.
+        md : ISSM model object, optional.
+            ISSM model object needed in some cases.
+
+        Returns
+        -------
+        None
+        """
+
+        ## Write headers to file
+        natures = np.array([_material_registry[nature].nature for nature in self.nature], dtype = int)
+        execute._write_model_field(fid, prefix, name = 'md.materials.nature', data = natures, format = 'IntMat', mattype = 3)
+        execute._write_model_field(fid, prefix, data = _material_registry['composite'].type, name = 'md.materials.type', format = 'Integer')
+
+        ## ISSM keeps only the first record of a given name, and several natures write earth_density,
+        ## so set it from the litho layers before any nature writes it
+        if 'litho' in self.nature:
+            self.earth_density = _layered_earth_density(self.numlayers, self.radius, self.density)
+
+        ## Deliberately call each nature's method with the composite as self: the fields live on the composite
+        for nature in self.nature:
+            _material_registry[nature].cls.marshall_class(self, fid, prefix, md, write_type = False)
+
+## ------------------------------------------------------
+## materials._layered_earth_density (internal function only)
+## ------------------------------------------------------
+def _layered_earth_density(numlayers, radius, density):
+    """
+    Mean density of a spherically layered earth [kg/m^3], from layer interface radii and layer densities.
+    """
+    mass = 0
+    for i in range(numlayers):
+        mass = mass + (pow(radius[i + 1], 3) - pow(radius[i], 3)) * density[i]
+    return mass / pow(radius[numlayers], 3)
 
 ## ------------------------------------------------------
 ## materials._material_specs (internal class only)

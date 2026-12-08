@@ -134,7 +134,11 @@ class lovenumbers(class_registry.manage_state):
         # Early return if required analyses and solution not requested
         if ('SealevelchangeAnalysis' not in analyses) or (solution == 'TransientSolution' and not md.transient.isslc):
             return
-        
+
+        # ISSM only reads love numbers for elastic GRD (grdmodel = 1); e.g. Ivins GRD (grdmodel = 2) never uses them
+        if not (md.solidearth.settings.isgrd and md.solidearth.settings.grdmodel == 1):
+            return md
+
         class_utils._check_field(md, fieldname = 'solidearth.lovenumbers.h', allow_nan = False, allow_inf = False)
         class_utils._check_field(md, fieldname = 'solidearth.lovenumbers.k', allow_nan = False, allow_inf = False)
         class_utils._check_field(md, fieldname = 'solidearth.lovenumbers.l', allow_nan = False, allow_inf = False)

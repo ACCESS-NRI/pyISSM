@@ -91,7 +91,7 @@ class earth(class_registry.manage_state):
         self.rotational        = rotational()
         self.planetradius      = tools.general.planetradius('earth')
         self.requested_outputs = []
-        self.transfercount     = []
+        self.transfercount     = [0]
         self.transitions       = []
         self.partitionice      = []
         self.partitionhydro    = []
@@ -349,7 +349,7 @@ class europa(class_registry.manage_state):
         self.rotational        = rotational()
         self.planetradius      = tools.general.planetradius('europa')
         self.requested_outputs = ['default']
-        self.transfercount     = []
+        self.transfercount     = [0]
         self.transitions       = []
         self.partitionice      = []
         self.partitionhydro    = []
@@ -543,11 +543,11 @@ class settings(class_registry.manage_state):
 
     Attributes
     ----------
-    reltol : float, default=0
-        Sea level change relative convergence criterion. Default 0: not applied.
-    abstol : float, default=0
-        Sea level change absolute convergence criterion. Default 0: not applied.
-    maxiter : int, default=0
+    reltol : float, default=0.01
+        Sea level change relative convergence criterion. NaN: not applied.
+    abstol : float, default=np.nan
+        Sea level change absolute convergence criterion. NaN: not applied.
+    maxiter : int, default=5
         Maximum number of nonlinear iterations.
     selfattraction : int, default=1
         Enables surface mass load to perturb the gravity field (0 or 1).
@@ -569,15 +569,15 @@ class settings(class_registry.manage_state):
         Compute GRD patterns (0 or 1). Default 0: not computed.
     compute_bp_grd : int, default=0
         Compute GRD patterns for bottom pressure loads (0 or 1). Default 0: not computed.
-    degacc : float, default=0
+    degacc : float, default=0.01
         Accuracy for numerical discretization of Green's functions [degrees]. Default: 0.01 deg.
-    timeacc : float, default=0
+    timeacc : float, default=1
         Time accuracy for numerical discretization of Green's functions [years]. Default: 1 year.
     horiz : int, default=0
         Horizontal displacement calculation flag.
     grdmodel : int, default=0
         Type of deformation model. 0: no GRD, 1: spherical GRD (SESAW), 2: half-space planar GRD (Ivins).
-    cross_section_shape : int, default=0
+    cross_section_shape : int, default=1
         Cross-section shape for loading. 1: square-edged (default), 2: elliptical.
 
     Methods
@@ -614,9 +614,9 @@ class settings(class_registry.manage_state):
 
     # Initialise with default parameters
     def __init__(self, other = None):
-        self.reltol = 0
-        self.abstol = 0
-        self.maxiter = 0
+        self.reltol = 0.01
+        self.abstol = np.nan
+        self.maxiter = 5
         self.selfattraction = 1
         self.elastic = 1
         self.viscous = 1
@@ -627,11 +627,11 @@ class settings(class_registry.manage_state):
         self.sealevelloading = 1
         self.isgrd = 0
         self.compute_bp_grd = 0
-        self.degacc = 0
-        self.timeacc = 0
+        self.degacc = 0.01
+        self.timeacc = 1
         self.horiz = 0
         self.grdmodel = 0
-        self.cross_section_shape = 0
+        self.cross_section_shape = 1
 
         # Inherit matching fields from provided class
         super().__init__(other)
@@ -719,6 +719,16 @@ class settings(class_registry.manage_state):
             else:
                 if self.grdmodel == 1:
                     raise Exception('pyissm.model.classes.solidearth.settings.check_consistency: model requires a 3D surface mesh to run GRD computations (change mesh from mesh2d to mesh3dsurface)')
+            # ISSM's Ivins core dereferences the litho material without a NULL check (a missing litho segfaults the solver)
+            # and reads its top two layers (lithosphere and mantle)
+            if self.grdmodel == 2:
+                if 'litho' not in getattr(md.materials, 'nature', []):
+                    raise Exception("pyissm.model.classes.solidearth.settings.check_consistency: grdmodel = 2 (Ivins) requires a litho material, e.g. md.materials = pyissm.model.classes.materials.composite('ice', 'litho', other = md.materials)")
+                class_utils._check_field(md, fieldname = 'materials.numlayers', scalar = True, ge = 2, allow_nan = False, allow_inf = False)
+                class_utils._check_field(md, fieldname = 'materials.radius', numel = md.materials.numlayers + 1, gt = 0, allow_nan = False, allow_inf = False)
+                class_utils._check_field(md, fieldname = 'materials.density', numel = md.materials.numlayers, gt = 0, allow_nan = False, allow_inf = False)
+                for fieldname in ['lame_mu', 'viscosity']:
+                    class_utils._check_field(md, fieldname = 'materials.' + fieldname, numel = md.materials.numlayers, ge = 0, allow_nan = False, allow_inf = False)
             if self.sealevelloading and not self.grdocean:
                 raise Exception('solidearthsettings checkconsistency error message: need grdocean on if sealevelloading flag is set')
 
