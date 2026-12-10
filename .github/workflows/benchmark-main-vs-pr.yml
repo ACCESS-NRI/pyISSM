@@ -57,6 +57,12 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
 
+      - name: Install build dependencies
+        # ISSM's configure needs NumPy in the Python it builds the wrappers against
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install numpy scipy netcdf4 matplotlib pytest
+
       - name: Get latest ISSM release tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
