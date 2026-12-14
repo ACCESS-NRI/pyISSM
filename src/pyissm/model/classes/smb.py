@@ -1506,7 +1506,7 @@ class gemb(class_registry.manage_state):
             '2: after Calonne et al., 2011']))
 
         s += '{}\n'.format(class_utils._field_display(self,'mappedforcingpoint','Mapping of which forcing point will map to each mesh element for ismappedforcing option (integer). Size number of elements.'))
-        s += '{}\n'.format(class_utils._field_display(self,'mappedforcingneighbors','Which forcing points should be used, along with mappedforcing point, to interpolate forcing between points, onto the element grid. Should be the the next three nearest points after mappedforcingpoint, which together surround the element in question. Used with the ismappedforcing and the ismappingusingneighbors options set true (integer). Set all columns to 0 to use nearest neighbor for that element. Size number of elements x 3.'))
+        s += '{}\n'.format(class_utils._field_display(self,'mappedforcingneighbors','Which forcing points should be used, along with mappedforcing point, to interpolate forcing between points, onto the element grid. Should be the the next three nearest points after mappedforcingpoint, which together surround the element in question. Used with the ismappedforcing and the ismappingusingneighbors options set true (integer). Set all columns to a negative value (e.g. -1) to use only mappedforcingpoint for that element (no interpolation). Size number of elements x 3.'))
         s += '{}\n'.format(class_utils._field_display(self,'mappedforcingelevation','The elevation of each mapped forcing location (m above sea level) for ismappedforcing option. Size number of forcing points.'))
         s += '{}\n'.format(class_utils._field_display(self,'lat_mappedforcing','The latitude coordinate of each mapped forcing location (degrees N) for ismappedforcing and ismappingusingneighbors options, if ismappingneighborxy=false. Size number of forcing points. NOTE that currently the GEMB mapping option (ismappedforcing with ismappingusingneighbors is true and ismappingneighborxy is false) assumes that the model mesh uses the default Polar projections of Northern Hemisphere EPSG:3413 or Southern Hemisphere EPSG:3031.'))
         s += '{}\n'.format(class_utils._field_display(self,'lon_mappedforcing','The longitude coordinate of each mapped forcing location (degrees E) for ismappedforcing and ismappingusingneighbors options, if ismappingneighborxy=false. Size number of forcing points. NOTE that currently the GEMB mapping option (ismappedforcing with ismappingusingneighbors is true and ismappingneighborxy is false) assumes that the model mesh uses the default Polar projections of Northern Hemisphere EPSG:3413 or Southern Hemisphere EPSG:3031.'))
@@ -1627,9 +1627,12 @@ class gemb(class_registry.manage_state):
             self.aValue = mesh._project_3d(md, vector = self.aValue, type = 'element')
         if not np.isnan(self.teValue):
             self.teValue = mesh._project_3d(md, vector = self.teValue, type = 'element')
-        if not np.isnan(self.mappedforcingpoint):
+        if not np.all(np.isnan(self.mappedforcingpoint)):
             self.mappedforcingpoint = mesh._project_3d(md, vector = self.mappedforcingpoint, type = 'element')
-        if not np.isnan(self.mappedforcingprecipscaling):
+        if not np.all(np.isnan(self.mappedforcingneighbors)):
+            nb = np.asarray(self.mappedforcingneighbors)
+            self.mappedforcingneighbors = np.column_stack([mesh._project_3d(md, vector = nb[:, k], type = 'element') for k in range(nb.shape[1])])
+        if not np.all(np.isnan(self.mappedforcingprecipscaling)):
             self.mappedforcingprecipscaling = mesh._project_3d(md, vector = self.mappedforcingprecipscaling, type = 'element')
         
         return self
@@ -1694,7 +1697,14 @@ class gemb(class_registry.manage_state):
             class_utils._check_field(md, fieldname = 'smb.lapsedlwrfValue', size = (sizeta[0]-1, ), allow_nan = False, allow_inf = False)
 
             if self.ismappingusingneighbors:
-                class_utils._check_field(md, fieldname = 'smb.mappedforcingneighbors', size = (md.mesh.numberofelements, 3), ge = 0, allow_nan = False, allow_inf = False)
+                class_utils._check_field(md, fieldname = 'smb.mappedforcingneighbors', size = (md.mesh.numberofelements, 3), allow_nan = False, allow_inf = False)
+                nb = np.asarray(self.mappedforcingneighbors)
+                if nb.ndim == 2 and nb.shape[1] == 3:
+                    npts = sizeta[0] - 1
+                    valid = np.all((nb >= 1) & (nb <= npts), axis = 1)   # 1-based point numbers
+                    single = np.all(nb < 0, axis = 1)                    # negative row = no interpolation
+                    if not np.all(valid | single):
+                        md.check_message('smb.mappedforcingneighbors: each row must hold three forcing point numbers between 1 and {} (1-based), or be all negative (e.g. -1) to use mappedforcingpoint only; 0 is not allowed'.format(npts))
                 if self.ismappingneighborxy:
                     class_utils._check_field(md, fieldname = 'smb.x_mappedforcing', size = (sizeta[0]-1, ), allow_nan = False, allow_inf = False)
                     class_utils._check_field(md, fieldname = 'smb.y_mappedforcing', size = (sizeta[0]-1, ), allow_nan = False, allow_inf = False)
@@ -1885,12 +1895,14 @@ class gemb(class_registry.manage_state):
             execute._write_model_field(fid, prefix, obj = self, fieldname = 'mappedforcingelevation', format ='DoubleMat', mattype = 3)
             execute._write_model_field(fid, prefix, obj = self, fieldname = 'lapseTaValue', format ='DoubleMat', mattype = 3)
             execute._write_model_field(fid, prefix, obj = self, fieldname = 'lapsedlwrfValue', format ='DoubleMat', mattype = 3)
-        if self.ismappingneighborxy:
-            execute._write_model_field(fid, prefix, obj = self, fieldname = 'x_mappedforcing', format ='DoubleMat', mattype = 3)
-            execute._write_model_field(fid, prefix, obj = self, fieldname = 'y_mappedforcing', format ='DoubleMat', mattype = 3)
-        else:
-            execute._write_model_field(fid, prefix, obj = self, fieldname = 'lat_mappedforcing', format ='DoubleMat', mattype = 3)
-            execute._write_model_field(fid, prefix, obj = self, fieldname = 'lon_mappedforcing', format ='DoubleMat', mattype = 3)
+            if self.ismappingusingneighbors:
+                execute._write_model_field(fid, prefix, obj = self, fieldname = 'mappedforcingneighbors', format ='IntMat', mattype = 3)
+                if self.ismappingneighborxy:
+                    execute._write_model_field(fid, prefix, obj = self, fieldname = 'x_mappedforcing', format ='DoubleMat', mattype = 3)
+                    execute._write_model_field(fid, prefix, obj = self, fieldname = 'y_mappedforcing', format ='DoubleMat', mattype = 3)
+                else:
+                    execute._write_model_field(fid, prefix, obj = self, fieldname = 'lat_mappedforcing', format ='DoubleMat', mattype = 3)
+                    execute._write_model_field(fid, prefix, obj = self, fieldname = 'lon_mappedforcing', format ='DoubleMat', mattype = 3)
 
         if self.isprecipforcingremapped:
             execute._write_model_field(fid, prefix, obj = self, fieldname = 'mappedforcingprecipscaling', format ='DoubleMat', mattype = 2)
